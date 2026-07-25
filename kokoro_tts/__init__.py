@@ -134,6 +134,145 @@ def chunk_text(text, initial_chunk_size=1000):
     
     return chunks
 
+
+def split_sentences(text):
+    """Return ordered sentence-like units while preserving punctuation."""
+    normalized = re.sub(r"[ \t]+", " ", text.strip())
+    return [
+        part.strip()
+        for part in re.split(r"(?<=[.!?])\s+|\n+", normalized)
+        if part.strip()
+    ]
+
+
+def chunk_text_by_phonemes(text, kokoro, lang, max_phonemes=450):
+    """Group complete sentences without exceeding Kokoro's phoneme context."""
+    chunks = []
+    current = []
+    current_phonemes = 0
+
+    def phoneme_count(value):
+        return len(kokoro.tokenizer.phonemize(value, lang))
+
+    def append_unit(unit):
+        nonlocal current, current_phonemes
+        candidate = " ".join((*current, unit))
+        candidate_phonemes = phoneme_count(candidate)
+        if current and candidate_phonemes > max_phonemes:
+            chunks.append(" ".join(current))
+            current = [unit]
+            current_phonemes = phoneme_count(unit)
+        else:
+            current.append(unit)
+            current_phonemes = candidate_phonemes
+
+    units = []
+    for paragraph in re.split(r"\n\s*\n+", text.strip()):
+        units.extend(split_sentences(paragraph))
+        units.append(None)
+
+    for sentence in units:
+        if sentence is None:
+            if current:
+                chunks.append(" ".join(current))
+                current = []
+                current_phonemes = 0
+            continue
+        if phoneme_count(sentence) <= max_phonemes:
+            append_unit(sentence)
+            continue
+
+        # Only a sentence that cannot fit by itself is divided. Prefer clause
+        # boundaries, falling back to words for an exceptionally long clause.
+        clauses = [p.strip() for p in re.split(r"(?<=[,;:])\s+", sentence) if p.strip()]
+        for clause in clauses:
+            if phoneme_count(clause) <= max_phonemes:
+                append_unit(clause)
+                continue
+            words = clause.split()
+            piece = []
+            for word in words:
+                candidate = " ".join((*piece, word))
+                if piece and phoneme_count(candidate) > max_phonemes:
+                    append_unit(" ".join(piece))
+                    piece = [word]
+                else:
+                    piece.append(word)
+            if piece:
+                append_unit(" ".join(piece))
+
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
+
+
+def count_words(text):
+    """Count whitespace-delimited language words for WPM measurement."""
+    return len(re.findall(r"\b[^\W_]+(?:['’-][^\W_]+)*\b", text, re.UNICODE))
+
+
+def create_audio_at_target_wpm(
+    kokoro, text, voice, speed, lang, target_wpm, debug=False, speed_state=None
+):
+    """Measure word and phoneme rates, then regenerate at a smoothed model speed."""
+    samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
+    words = count_words(text)
+    phonemes = len(kokoro.tokenizer.phonemize(text, lang))
+    duration = len(samples) / sample_rate
+    if not words or not phonemes or duration <= 0:
+        return samples, sample_rate, speed
+
+    measured_wpm = words * 60.0 / duration
+    measured_pps = phonemes / duration
+    if speed_state is None:
+        speed_state = {}
+    previous_words = speed_state.get("words", 0)
+    previous_phonemes = speed_state.get("phonemes", 0)
+    reference_phonemes_per_word = (
+        previous_phonemes / previous_words
+        if previous_words
+        else phonemes / words
+    )
+    target_pps = target_wpm * reference_phonemes_per_word / 60.0
+
+    wpm_ratio = target_wpm / measured_wpm
+    phoneme_ratio = target_pps / measured_pps
+    raw_speed = float(np.clip(speed * np.sqrt(wpm_ratio * phoneme_ratio), 0.5, 2.0))
+    previous_speed = speed_state.get("previous_speed", speed)
+    corrected_speed = float(np.clip(
+        0.5 * raw_speed + 0.5 * previous_speed,
+        max(0.5, previous_speed * 0.92),
+        min(2.0, previous_speed * 1.08),
+    ))
+    speed_state["words"] = previous_words + words
+    speed_state["phonemes"] = previous_phonemes + phonemes
+
+    if (
+        np.isclose(measured_wpm, target_wpm, rtol=0.01)
+        and np.isclose(measured_pps, target_pps, rtol=0.03)
+    ) or np.isclose(corrected_speed, speed):
+        if debug:
+            sys.stdout.write(
+                f"DEBUG: Rate target: {measured_wpm:.1f} WPM, {measured_pps:.1f} phonemes/s; "
+                f"model speed={speed:.3f}, no retry needed\n"
+            )
+        speed_state["previous_speed"] = speed
+        return samples, sample_rate, speed
+
+    corrected_samples, corrected_sample_rate = kokoro.create(
+        text, voice=voice, speed=corrected_speed, lang=lang
+    )
+    result_wpm = words * 60.0 / (len(corrected_samples) / corrected_sample_rate)
+    result_pps = phonemes / (len(corrected_samples) / corrected_sample_rate)
+    speed_state["previous_speed"] = corrected_speed
+    if debug:
+        sys.stdout.write(
+            f"DEBUG: Rate target: {measured_wpm:.1f} -> {result_wpm:.1f} WPM, "
+            f"{measured_pps:.1f} -> {result_pps:.1f} phonemes/s "
+            f"(target {target_pps:.1f}), model speed {speed:.3f} -> {corrected_speed:.3f}\n"
+        )
+    return corrected_samples, corrected_sample_rate, corrected_speed
+
 def validate_language(lang, kokoro):
     """Validate if the language is supported."""
     try:
@@ -160,6 +299,7 @@ Commands:
 Options:
     --stream            Stream audio instead of saving to file
     --speed <float>     Set speech speed (default: 1.0)
+    --target-wpm <float> Stabilize saved audio toward a target words/minute (60-400)
     --lang <str>        Set language (default: en-us)
     --voice <str>       Set voice or blend voices (default: interactive selection)
     --split-output <dir> Save each chunk as separate file in directory
@@ -704,8 +844,8 @@ class PdfParser:
                 
         return '\n'.join(chapter_text)
 
-def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: float, lang: str, 
-                           retry_count=0, debug=False) -> tuple[list[float] | None, int | None]:
+def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: float, lang: str,
+                           retry_count=0, debug=False, target_wpm=None, speed_state=None) -> tuple[list[float] | None, int | None]:
     """Process a single chunk of text sequentially with automatic chunk size adjustment."""
     try:
         if debug:
@@ -716,7 +856,12 @@ def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: floa
             sys.stdout.write("\n")  # Move back to progress line
             sys.stdout.flush()
         
-        samples, sample_rate = kokoro.create(chunk, voice=voice, speed=speed, lang=lang)
+        if target_wpm is None:
+            samples, sample_rate = kokoro.create(chunk, voice=voice, speed=speed, lang=lang)
+        else:
+            samples, sample_rate, _ = create_audio_at_target_wpm(
+                kokoro, chunk, voice, speed, lang, target_wpm, debug, speed_state
+            )
         return samples, sample_rate
     except Exception as e:
         error_msg = str(e)
@@ -736,25 +881,8 @@ def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: floa
                 sys.stdout.write("\n")
             sys.stdout.flush()
             
-            # Split this chunk into smaller pieces
-            words = chunk.split()
-            current_piece = []
-            current_size = 0
-            pieces = []
-            
-            for word in words:
-                word_size = len(word) + 1  # +1 for space
-                if current_size + word_size > new_size:
-                    if current_piece:
-                        pieces.append(' '.join(current_piece).strip())
-                    current_piece = [word]
-                    current_size = word_size
-                else:
-                    current_piece.append(word)
-                    current_size += word_size
-            
-            if current_piece:
-                pieces.append(' '.join(current_piece).strip())
+            # Preserve sentence boundaries even in the emergency path.
+            pieces = chunk_text_by_phonemes(chunk, kokoro, lang, max_phonemes=400)
             
             if debug:
                 sys.stdout.write("\033[K")
@@ -776,7 +904,7 @@ def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: floa
                     sys.stdout.flush()
                 
                 samples, sr = process_chunk_sequential(piece, kokoro, voice, speed, lang, 
-                                                     retry_count + 1, debug)
+                                                     retry_count + 1, debug, target_wpm, speed_state)
                 if samples is not None:
                     all_samples.extend(samples)
                     last_sample_rate = sr
@@ -811,7 +939,7 @@ def process_chunk_sequential(chunk: str, kokoro: Kokoro, voice: str, speed: floa
 
 def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, lang="en-us", 
                          stream=False, split_output=None, format="wav", debug=False, stdin_indicators=None,
-                         model_path="kokoro-v1.0.onnx", voices_path="voices-v1.0.bin"):
+                         model_path="kokoro-v1.0.onnx", voices_path="voices-v1.0.bin", target_wpm=None):
     global stop_spinner
     
     # Define stdin indicators if not provided
@@ -934,7 +1062,7 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
         # Stream each chapter
         for chapter in chapters:
             print(f"\nStreaming: {chapter['title']}")
-            chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+            chunks = chunk_text_by_phonemes(chapter['content'], kokoro, lang)
             asyncio.run(stream_audio(kokoro, chapter['content'], voice, speed, lang, debug))
     else:
         if split_output:
@@ -947,7 +1075,7 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
                 if os.path.exists(chapter_dir):
                     info_file = os.path.join(chapter_dir, "info.txt")
                     if os.path.exists(info_file):
-                        chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+                        chunks = chunk_text_by_phonemes(chapter['content'], kokoro, lang)
                         total_chunks = len(chunks)
                         existing_chunks = len([f for f in os.listdir(chapter_dir) 
                                             if f.startswith("chunk_") and f.endswith(f".{format}")])
@@ -967,8 +1095,9 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
                     with open(info_file, "w", encoding="utf-8") as f:
                         f.write(f"Title: {chapter['title']}\n")
                 
-                chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+                chunks = chunk_text_by_phonemes(chapter['content'], kokoro, lang)
                 total_chunks = len(chunks)
+                speed_state = {"previous_speed": speed}
                 processed_chunks = len([f for f in os.listdir(chapter_dir) 
                                      if f.startswith("chunk_") and f.endswith(f".{format}")])
                 
@@ -996,7 +1125,8 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
                     try:
                         samples, sample_rate = process_chunk_sequential(
                             chunk, kokoro, voice, speed, lang, 
-                            retry_count=0, debug=debug  # Add retry parameters
+                            retry_count=0, debug=debug, target_wpm=target_wpm,
+                            speed_state=speed_state
                         )
                         if samples is not None:
                             sf.write(chunk_file, samples, sample_rate)
@@ -1023,9 +1153,10 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
             
             for chapter_num, chapter in enumerate(chapters, 1):
                 print(f"\nProcessing: {chapter['title']}")
-                chunks = chunk_text(chapter['content'], initial_chunk_size=1000)
+                chunks = chunk_text_by_phonemes(chapter['content'], kokoro, lang)
                 processed_chunks = 0
                 total_chunks = len(chunks)
+                speed_state = {"previous_speed": speed}
                 
                 for chunk_num, chunk in enumerate(chunks, 1):
                     if stop_audio:  # Check for interruption
@@ -1041,7 +1172,8 @@ def convert_text_to_audio(input_file, output_file=None, voice=None, speed=1.0, l
                     try:
                         samples, sr = process_chunk_sequential(
                             chunk, kokoro, voice, speed, lang,
-                            retry_count=0, debug=debug  # Add retry parameters
+                            retry_count=0, debug=debug, target_wpm=target_wpm,
+                            speed_state=speed_state
                         )
                         if samples is not None:
                             if sample_rate is None:
@@ -1069,7 +1201,7 @@ async def stream_audio(kokoro, text, voice, speed, lang, debug=False):
     stop_audio = False
     
     print("Starting audio stream...")
-    chunks = chunk_text(text, initial_chunk_size=1000)
+    chunks = chunk_text_by_phonemes(text, kokoro, lang)
     
     for i, chunk in enumerate(chunks, 1):
         if stop_audio:
@@ -1236,6 +1368,7 @@ def get_valid_options():
         '--merge-chunks',
         '--stream',
         '--speed',
+        '--target-wpm',
         '--lang',
         '--voice',
         '--split-output',
@@ -1265,7 +1398,7 @@ def main():
         if arg.startswith('--') and arg not in valid_options:
             unknown_options.append(arg)
             # Skip the next argument if it's a value for an option that takes parameters
-        elif arg in {'--speed', '--lang', '--voice', '--split-output', '--format', '--model', '--voices'}:
+        elif arg in {'--speed', '--target-wpm', '--lang', '--voice', '--split-output', '--format', '--model', '--voices'}:
             i += 1
         i += 1
     
@@ -1331,6 +1464,7 @@ def main():
 
     stream = '--stream' in sys.argv
     speed = 1.0  # default speed
+    target_wpm = None
     lang = "en-us"  # default language
     voice = None  # default to interactive selection
     split_output = None
@@ -1346,6 +1480,15 @@ def main():
                 speed = float(sys.argv[i + 1])
             except ValueError:
                 print("Error: Speed must be a number")
+                sys.exit(1)
+        elif arg == '--target-wpm' and i + 1 < len(sys.argv):
+            try:
+                target_wpm = float(sys.argv[i + 1])
+            except ValueError:
+                print("Error: Target WPM must be a number")
+                sys.exit(1)
+            if not 60 <= target_wpm <= 400:
+                print("Error: Target WPM must be between 60 and 400")
                 sys.exit(1)
         elif arg == '--lang' and i + 1 < len(sys.argv):
             lang = sys.argv[i + 1]
@@ -1370,6 +1513,14 @@ def main():
             sys.exit(1)
         merge_chunks_to_chapters(split_output, format)
         sys.exit(0)
+
+    if '--target-wpm' in sys.argv and target_wpm is None:
+        print("Error: --target-wpm requires a number between 60 and 400")
+        sys.exit(1)
+
+    if target_wpm is not None and lang in {'ja', 'cmn'}:
+        print(f"Error: --target-wpm is not supported for {lang}; those languages do not use whitespace-delimited words.")
+        sys.exit(1)
     
     # Normal processing mode
     if not input_file:
@@ -1389,14 +1540,17 @@ def main():
     
     # Add debug flag
     debug = '--debug' in sys.argv
+
+    if stream and target_wpm is not None:
+        print("Error: --target-wpm is not supported with --stream; save the audio to a file instead.")
+        sys.exit(1)
     
     # Convert text to audio with debug flag
     convert_text_to_audio(input_file, output_file, voice=voice, stream=stream, 
                          speed=speed, lang=lang, split_output=split_output, 
                          format=format, debug=debug, stdin_indicators=stdin_indicators,
-                         model_path=model_path, voices_path=voices_path)
+                         model_path=model_path, voices_path=voices_path, target_wpm=target_wpm)
 
 
 if __name__ == '__main__':
     main()
-

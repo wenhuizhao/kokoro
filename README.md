@@ -183,6 +183,7 @@ kokoro-tts <input_text_file> [<output_audio_file>] [options]
 
 - `--stream`: Stream audio instead of saving to file
 - `--speed <float>`: Set speech speed (default: 1.0)
+- `--target-wpm <float>`: Stabilize saved audio toward 60-400 words per minute. Text is grouped at complete sentence boundaries below the model's phoneme limit, then each group is measured by both word and phoneme rate and regenerated at a smoothed native model speed. Corrections are limited to 8% between groups. This roughly doubles generation time and is not available with `--stream`, Japanese, or Chinese.
 - `--lang <str>`: Set language (default: en-us)
 - `--voice <str>`: Set voice or blend voices (default: interactive selection)
   - Single voice: Use voice name (e.g., "af_sarah")
@@ -203,6 +204,9 @@ kokoro-tts <input_text_file> [<output_audio_file>] [options]
 ```bash
 # Basic usage with output file
 kokoro-tts input.txt output.wav --speed 1.2 --lang en-us --voice af_sarah
+
+# Keep sections near 220 WPM while retaining the model's normal delivery
+kokoro-tts input.txt output.wav --speed 1.0 --target-wpm 220 --voice am_onyx
 
 # Read from standard input (stdin)
 echo "Hello World" | kokoro-tts - --stream
